@@ -4,3 +4,6 @@ forza.mp4
 yolov8x6_animeface.pt
 video/
 output_shorts/
+*.mp4
+*.pt
+__pycache__/
