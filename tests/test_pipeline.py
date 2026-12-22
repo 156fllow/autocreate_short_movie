@@ -90,7 +90,27 @@ class ExpressionTest(unittest.TestCase):
 
     def test_model_choice(self):
         self.assertEqual([expression.choose_model(v) for v in (15.9, 6.0, 4.0)],
-                         [expression.MODEL_7B, expression.MODEL_2B, None])
+                         [expression.MODEL_7B, None, None])
+
+
+class ExpressionFilterTest(unittest.TestCase):
+    def run_filter(self, answers, top):
+        judge = mock.Mock()
+        judge.judge.side_effect = answers
+        segments = [hs.Segment(i * 30, i * 30 + 20, i * 30 + 5, 1) for i in range(8)]
+        frame = np.zeros((100, 100, 3), np.uint8)
+        with mock.patch.object(pm, "load_judge", return_value=judge), \
+                mock.patch.object(pm, "free_vram"), mock.patch("builtins.print"), \
+                mock.patch.object(pm, "read_frames", side_effect=lambda *_: iter([frame])):
+            chosen = pm.filter_by_expression("v.mp4", segments, [(0, 0, 50, 40)] * 8, top, "x")
+        return [int(s.start // 30) for s, _, _ in chosen], judge.judge.call_count
+
+    def test_normal_expression_is_replaced_by_next_candidate(self):
+        answers = ["大爆笑", expression.NORMAL, None, "絶叫"]
+        self.assertEqual(self.run_filter(answers, 3), ([0, 2, 3], 4))
+
+    def test_gives_up_when_model_cannot_decide(self):
+        self.assertEqual(self.run_filter([None] * 5, 8), (list(range(8)), 5))
 
 
 class RenderTest(unittest.TestCase):

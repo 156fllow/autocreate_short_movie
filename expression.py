@@ -5,15 +5,12 @@ NORMAL = "通常・その他"
 LABELS = ["大爆笑", "絶叫", "驚愕", NORMAL]
 MIN_VOTES = 3
 MODEL_7B = "Qwen/Qwen2-VL-7B-Instruct"
-MODEL_2B = "Qwen/Qwen2-VL-2B-Instruct"
+GIVE_UP_AFTER = 5       # 判定不能がこの回数続いたら、そのモデルでの判定をやめる
 
 
 def choose_model(vram_gb):
-    if vram_gb >= 15:
-        return MODEL_7B
-    if vram_gb >= 5.5:
-        return MODEL_2B
-    return None
+    # 2B は画像ではなく選択肢の順序で答えるため、自動では選ばない
+    return MODEL_7B if vram_gb >= 15 else None
 
 
 def parse_label(text):

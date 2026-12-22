@@ -63,7 +63,10 @@ def timestamp(sec):
 
 def select_highlights(ffmpeg, args):
     print(f"[1/3] 音声を解析しています: {args.video}")
-    loudness = hs.read_loudness(ffmpeg, args.video)
+    try:
+        loudness = hs.read_loudness(ffmpeg, args.video)
+    except RuntimeError as e:
+        sys.exit(str(e))
     if len(loudness) < MIN_VIDEO_SEC:
         sys.exit(f"動画が短すぎます ({len(loudness)}秒)。{MIN_VIDEO_SEC}秒以上必要です。")
     score = hs.audio_score(loudness)
@@ -76,7 +79,7 @@ def select_highlights(ffmpeg, args):
     # 表情判定で落ちる分を見込んで多めに選ぶ
     pool = args.top if args.vlm == "off" else args.top * 2
     segments = hs.select_segments(score, pool, args.min_len, args.max_len,
-                                  skip_edge=args.skip_edge)
+                                  skip_edge=min(args.skip_edge, len(loudness) // 10))
     print(f"  候補 {len(segments)} 件")
     return segments, len(loudness)
 
@@ -133,7 +136,7 @@ def load_judge(option):
     vram = torch.cuda.get_device_properties(0).total_memory / 2**30
     model_id = expression.choose_model(vram) if option == "auto" else option
     if model_id is None:
-        print(f"  表情判定なし (VRAM {vram:.1f}GB では不足)")
+        print(f"  表情判定なし (7B モデルには VRAM {vram:.1f}GB では不足)")
         return None
     print(f"  表情判定モデル: {model_id}")
     judge = expression.ExpressionJudge(model_id)
@@ -149,21 +152,25 @@ def filter_by_expression(video, segments, boxes, top, option):
     """スコア順に見て、平常の表情だと確認できた区間だけを除く。"""
     import cv2
     from PIL import Image
+    import expression
     judge = load_judge(option)
     if judge is None:
         return [(s, b, None) for s, b in zip(segments, boxes)][:top]
     cap = cv2.VideoCapture(str(video))
-    chosen = []
+    chosen, undecided = [], 0
     for seg, box in zip(segments, boxes):
         label = None
-        if box:
+        if box and undecided < expression.GIVE_UP_AFTER:
             x, y, w, h = box
             times = np.clip([seg.peak - 2, seg.peak, seg.peak + 2], seg.start, seg.end - 0.5)
             images = [Image.fromarray(cv2.cvtColor(f[y:y + h, x:x + w], cv2.COLOR_BGR2RGB)).resize((462, 360))
                       for f in read_frames(cap, times)]
             label = judge.judge(images) if images else None
-        print(f"  {timestamp(seg.peak)} 表情: {label or '判定不能'}")
-        if label != "通常・その他":
+            undecided = 0 if label else undecided + 1
+            print(f"  {timestamp(seg.peak)} 表情: {label or '判定不能'}")
+            if undecided == expression.GIVE_UP_AFTER:
+                print("  警告: 判定不能が続くため、以降の表情判定を省略します。")
+        if label != expression.NORMAL:
             chosen.append((seg, box, label))
         if len(chosen) == top:
             break
@@ -248,6 +255,9 @@ def main(argv=None):
         report.append({"rank": rank, "file": path.name, "start": seg.start, "end": seg.end, "peak": seg.peak,
                        "score": round(seg.score, 3), "expression": label, "avatar_crop": box, "error": error})
     (args.output / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    stale = {p.name for p in args.output.glob("*.mp4")} - {r["file"] for r in report}
+    if stale:
+        print(f"  注意: 以前の実行で作られた動画が {len(stale)} 本残っています。今回の結果は report.json を見てください。")
     print(f"成功 {len(chosen) - failed} 本 / 失敗 {failed} 本")
     return 1 if failed else 0
 
