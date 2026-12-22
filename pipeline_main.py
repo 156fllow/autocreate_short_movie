@@ -1,277 +1,256 @@
-import os
-import sys
+"""配信アーカイブから見どころを選び、縦型ショート動画 (1080x1920) を書き出す。"""
+import argparse
+import gc
+import json
+import shutil
 import subprocess
-import urllib.request
-import cv2
-import torch
+import sys
+from pathlib import Path
+
 import numpy as np
-import warnings
-from transformers import Qwen2VLForConditionalGeneration, AutoProcessor
-from qwen_vl_utils import process_vision_info
-from ultralytics import YOLO
 
-# 共通の警告抑制
-warnings.filterwarnings("ignore", category=FutureWarning)
-warnings.filterwarnings("ignore", category=UserWarning)
+import highlight_scoring as hs
 
-# ==========================================
-# ⚙️ グローバル設定パラメータ (RTX 5070 Ti 本番仕様)
-# ==========================================
-VIDEO_PATH = "apex.mp4"
-OUTPUT_DIR = "./output_shorts"
-FFMPEG_PATH = "./ffmpeg.exe"
+HERE = Path(__file__).resolve().parent
+YOLO_MODEL_PATH = HERE / "yolov8x6_animeface.pt"
+MIN_VIDEO_SEC = 60
 
-# モデルファイル設定
-YOLO_MODEL_PATH = "yolov8x6_animeface.pt"
-VLM_MODEL_ID = "Qwen/Qwen2-VL-7B-Instruct"
 
-# 走行中のアバター初期位置 (X, Y, Width, Height) - フェーズ2のオプティカルフロー用
-ROI_COORDS_INIT = (1420, 220, 462, 360) 
+def parse_args(argv=None):
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("video", type=Path, help="入力動画")
+    p.add_argument("--chat", type=Path, help="チャット (省略時は <動画名>.chat.txt があれば使う)")
+    p.add_argument("--output", type=Path, help="出力先 (省略時は output_shorts/<動画名>)")
+    p.add_argument("--top", type=int, default=20, help="書き出す本数 (既定: 20)")
+    p.add_argument("--min-len", type=int, default=15, help="最短の秒数 (既定: 15)")
+    p.add_argument("--max-len", type=int, default=60, help="最長の秒数 (既定: 60)")
+    p.add_argument("--skip-edge", type=int, default=120,
+                   help="配信の最初と最後を除外する秒数 (既定: 120)")
+    p.add_argument("--vlm", default="auto", help="表情判定: auto / off / Hugging Face のモデルID (既定: auto)")
+    p.add_argument("--encoder", default="h264_nvenc", help="映像エンコーダ (既定: h264_nvenc)")
+    p.add_argument("--dry-run", action="store_true", help="区間の選択だけを行い、書き出さない")
+    args = p.parse_args(argv)
+    if args.top < 1:
+        p.error("--top は1以上にしてください")
+    if not 15 <= args.min_len <= args.max_len:
+        p.error("--min-len は15以上、--max-len 以下にしてください")
+    if args.skip_edge < 0:
+        p.error("--skip-edge は0以上にしてください")
+    if not args.video.is_file():
+        p.error(f"動画が見つかりません: {args.video}")
+    if args.chat and not args.chat.is_file():
+        p.error(f"チャットが見つかりません: {args.chat}")
+    if args.chat is None:
+        default = args.video.with_suffix(".chat.txt")
+        args.chat = default if default.is_file() else None
+    args.output = args.output or HERE / "output_shorts" / args.video.stem
+    return args
 
-# ==========================================
-# 🎵 PHASE 1: 音声エネルギー高速スキャン
-# ==========================================
-def merge_adjacent_times(times, max_gap=3.0, pre_margin=5.0, post_margin=15.0):
-    if len(times) == 0: return []
-    raw_segments = []
-    seg_start = times[0]
-    seg_end = times[0]
-    for t in times[1:]:
-        if t - seg_end <= max_gap:
-            seg_end = t
-        else:
-            raw_segments.append((seg_start, seg_end))
-            seg_start = t
-            seg_end = t
-    raw_segments.append((seg_start, seg_end))
-    
-    merged = []
-    for start, end in raw_segments:
-        s = max(0.0, start - pre_margin)
-        e = end + post_margin
-        if not merged:
-            merged.append((s, e))
-        else:
-            prev_start, prev_end = merged[-1]
-            if s <= prev_end:
-                merged[-1] = (prev_start, max(prev_end, e))
-            else:
-                merged.append((s, e))
-    return merged
 
-def run_phase1_audio_scan(video_path, threshold_k=2.5):
-    import librosa
-    print(f"\n=============================================")
-    print(f"🎵 PHASE 1: Scanning Audio from {video_path}...")
-    print(f"=============================================")
-    
-    y, sr = librosa.load(video_path, sr=16000, mono=True)
-    hop_length = 512
-    rms = librosa.feature.rms(y=y, frame_length=2048, hop_length=hop_length)[0]
-    
-    threshold = np.mean(rms) + threshold_k * np.std(rms)
-    frames = np.where(rms > threshold)[0]
-    times = librosa.frames_to_time(frames, sr=sr, hop_length=hop_length)
-    
-    raw_segments = merge_adjacent_times(times)
-    segments = [{"id": i+1, "start": s, "end": e} for i, (s, e) in enumerate(raw_segments)]
-    print(f"  ➔ Found {len(segments)} potential highlight candidates via audio spikes.")
-    return segments
+def find_tool(name):
+    """同じフォルダーの exe を優先し、なければ PATH から探す。"""
+    local = HERE / f"{name}.exe"
+    path = str(local) if local.is_file() else shutil.which(name)
+    if not path:
+        sys.exit(f"{name} が見つかりません。{HERE} に置くか、PATH に追加してください。")
+    return path
 
-# ==========================================
-# 👁️ PHASE 2: 高密度フロー ＆ VLMコンテキストバリデーション
-# ==========================================
-def analyze_motion(video_path, start, end, roi):
-    cap = cv2.VideoCapture(video_path)
-    cap.set(cv2.CAP_PROP_POS_MSEC, start * 1000)
-    rx, ry, rw, rh = roi
-    ret, frame = cap.read()
-    if not ret: return 0, start
-    prev_gray = cv2.cvtColor(frame[ry:ry+rh, rx:rx+rw], cv2.COLOR_BGR2GRAY)
-    
-    max_motion = 0.0
-    peak_time = start
-    frame_count = 0
-    
-    while cap.isOpened():
-        current_sec = cap.get(cv2.CAP_PROP_POS_MSEC) / 1000.0
-        if current_sec > end: break
-        ret, frame = cap.read()
-        if not ret: break
-        
-        frame_count += 1
-        if frame_count % 3 != 0: continue
-        
-        gray = cv2.cvtColor(frame[ry:ry+rh, rx:rx+rw], cv2.COLOR_BGR2GRAY)
-        flow = cv2.calcOpticalFlowFarneback(prev_gray, gray, None, 0.5, 3, 15, 3, 5, 1.2, 0)
-        magnitude, _ = cv2.cartToPolar(flow[..., 0], flow[..., 1])
-        motion = np.mean(magnitude)
-        
-        if motion > max_motion:
-            max_motion = motion
-            peak_time = current_sec
-        prev_gray = gray
+
+def timestamp(sec):
+    sec = int(sec)
+    return f"{sec // 3600}h{sec % 3600 // 60:02}m{sec % 60:02}s"
+
+
+def select_highlights(ffmpeg, args):
+    print(f"[1/3] 音声を解析しています: {args.video}")
+    loudness = hs.read_loudness(ffmpeg, args.video)
+    if len(loudness) < MIN_VIDEO_SEC:
+        sys.exit(f"動画が短すぎます ({len(loudness)}秒)。{MIN_VIDEO_SEC}秒以上必要です。")
+    score = hs.audio_score(loudness)
+    if args.chat:
+        messages = hs.read_chat(args.chat)
+        print(f"  チャット {len(messages)} 件を加味します: {args.chat}")
+        if messages and messages[-1][0] > len(loudness) + 60:
+            print("  警告: チャットが動画より長く続いています。別の配信のチャットではありませんか?")
+        score = score + hs.chat_score(messages, len(loudness))
+    # 表情判定で落ちる分を見込んで多めに選ぶ
+    pool = args.top if args.vlm == "off" else args.top * 2
+    segments = hs.select_segments(score, pool, args.min_len, args.max_len,
+                                  skip_edge=args.skip_edge)
+    print(f"  候補 {len(segments)} 件")
+    return segments, len(loudness)
+
+
+def read_frames(cap, times):
+    import cv2
+    for t in times:
+        cap.set(cv2.CAP_PROP_POS_MSEC, t * 1000)
+        ok, frame = cap.read()
+        if ok:
+            yield frame
+
+
+def locate_avatar(video, segments, duration):
+    """区間ごとの切り抜き範囲を返す。アバターがいない区間は None。"""
+    import cv2
+    import torch
+    from ultralytics import YOLO
+    import avatar
+
+    if not YOLO_MODEL_PATH.is_file():
+        sys.exit(f"顔検出モデルが見つかりません: {YOLO_MODEL_PATH}")
+    model = YOLO(str(YOLO_MODEL_PATH)).to("cuda", dtype=torch.bfloat16)
+    cap = cv2.VideoCapture(str(video))
+    size = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)), int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    margin = duration * 0.02
+    overall = avatar.dominant_face(
+        avatar.detect_faces(model, cap, np.linspace(margin, duration - margin, 30)), min_ratio=0.3)
+    boxes = []
+    for seg in segments:
+        faces = avatar.detect_faces(model, cap, np.linspace(seg.start + 1, seg.end - 1, 5))
+        face = avatar.dominant_face(faces, near=overall) if overall is not None else None
+        if face is None:
+            face = avatar.dominant_face(faces, min_ratio=0.8)
+        boxes.append(None if face is None else avatar.crop_box(face, *size))
     cap.release()
-    return max_motion, peak_time
-
-def run_phase2_vlm_filter(video_path, candidates):
-    print(f"\n=============================================")
-    print(f"🧠 PHASE 2: Validating Expressions with Qwen2-VL-7B...")
-    print(f"=============================================")
-    
-    model = Qwen2VLForConditionalGeneration.from_pretrained(
-        VLM_MODEL_ID, torch_dtype=torch.bfloat16, device_map="auto"
-    )
-    processor = AutoProcessor.from_pretrained(VLM_MODEL_ID)
-    
-    verified = []
-    motion_threshold = 1.2
-    
-    for seg in candidates:
-        max_motion, peak_time = analyze_motion(video_path, seg['start'], seg['end'], ROI_COORDS_INIT)
-        if max_motion < motion_threshold: continue
-        
-        # ピークフレームの抽出
-        cap = cv2.VideoCapture(video_path)
-        cap.set(cv2.CAP_PROP_POS_MSEC, peak_time * 1000)
-        ret, frame = cap.read()
-        cap.release()
-        if not ret: continue
-        
-        rx, ry, rw, rh = ROI_COORDS_INIT
-        temp_img_path = "temp_vlm_peak.jpg"
-        cv2.imwrite(temp_img_path, frame[ry:ry+rh, rx:rx+rw])
-        
-        messages = [{
-            "role": "user",
-            "content": [
-                {"type": "image", "image": temp_img_path},
-                {"type": "text", "text": "これはVTuberのワイプ画面です。アバターの表情のコンテキストを解析し、[大爆笑, 絶叫, 驚愕, 通常・その他] の中から最も適切なものを1つだけ返してください。思考プロセスやそれ以外の文字は一切出力しないでください。"}
-            ]
-        }]
-        
-        text = processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
-        image_inputs, video_inputs = process_vision_info(messages)
-        inputs = processor(text=[text], images=image_inputs, videos=video_inputs, padding=True, return_tensors="pt").to("cuda")
-        
-        with torch.no_grad():
-            generated_ids = model.generate(**inputs, max_new_tokens=15)
-            generated_ids_trimmed = [out_ids[len(in_ids):] for in_ids, out_ids in zip(inputs.input_ids, generated_ids)]
-            output_text = processor.batch_decode(generated_ids_trimmed, skip_special_tokens=True)[0].strip()
-            
-        if os.path.exists(temp_img_path): os.remove(temp_img_path)
-        
-        print(f"  🎬 Segment {seg['id']} -> Motion: {max_motion:.2f} | Emotion: 【{output_text}】")
-        if output_text in ["大爆笑", "絶叫", "驚愕"]:
-            verified.append({
-                "id": seg['id'], "start": seg['start'], "end": seg['end'],
-                "emotion": output_text, "motion": max_motion
-            })
-            
-    # 🔥 【超重要】フェーズ3へ移行する前にVLMモデルをVRAMから完全にパージし、メモリを解放する
     del model
-    del processor
-    torch.cuda.empty_cache()
-    import gc
+    free_vram()
+    print(f"  アバターを検出: {sum(b is not None for b in boxes)}/{len(boxes)} 区間")
+    return boxes
+
+
+def free_vram():
+    import torch
     gc.collect()
-    print("  ➔ VLM cached memory cleared from RTX 5070 Ti.")
-    
-    return verified
+    torch.cuda.empty_cache()
 
-# ==========================================
-# 🎯 PHASE 3: YOLOv8x6による動的認識 ＆ FFmpeg NVENC切り出し
-# ==========================================
-def detect_avatar_roi_yolo(yolo_model, video_path, target_time):
-    cap = cv2.VideoCapture(video_path)
-    cap.set(cv2.CAP_PROP_POS_MSEC, (target_time + 1.0) * 1000)
-    ret, frame = cap.read()
+
+def load_judge(option):
+    import torch
+    import expression
+    if option == "off":
+        return None
+    vram = torch.cuda.get_device_properties(0).total_memory / 2**30
+    model_id = expression.choose_model(vram) if option == "auto" else option
+    if model_id is None:
+        print(f"  表情判定なし (VRAM {vram:.1f}GB では不足)")
+        return None
+    print(f"  表情判定モデル: {model_id}")
+    judge = expression.ExpressionJudge(model_id)
+    if judge.is_reliable():
+        return judge
+    print("  警告: このモデルは無地の画像にも感情を答えるため、表情判定を使いません。")
+    del judge
+    free_vram()
+    return None
+
+
+def filter_by_expression(video, segments, boxes, top, option):
+    """スコア順に見て、平常の表情だと確認できた区間だけを除く。"""
+    import cv2
+    from PIL import Image
+    judge = load_judge(option)
+    if judge is None:
+        return [(s, b, None) for s, b in zip(segments, boxes)][:top]
+    cap = cv2.VideoCapture(str(video))
+    chosen = []
+    for seg, box in zip(segments, boxes):
+        label = None
+        if box:
+            x, y, w, h = box
+            times = np.clip([seg.peak - 2, seg.peak, seg.peak + 2], seg.start, seg.end - 0.5)
+            images = [Image.fromarray(cv2.cvtColor(f[y:y + h, x:x + w], cv2.COLOR_BGR2RGB)).resize((462, 360))
+                      for f in read_frames(cap, times)]
+            label = judge.judge(images) if images else None
+        print(f"  {timestamp(seg.peak)} 表情: {label or '判定不能'}")
+        if label != "通常・その他":
+            chosen.append((seg, box, label))
+        if len(chosen) == top:
+            break
     cap.release()
-    
-    fallback_roi = (1420, 220, 462, 360)
-    if not ret: return fallback_roi
-        
-    results = yolo_model(frame, conf=0.45, verbose=False)
-    boxes = results[0].boxes
-    if len(boxes) == 0: return fallback_roi
-        
-    fx1, fy1, fx2, fy2 = boxes[0].xyxy[0].cpu().numpy()
-    fx, fy, fw, fh = fx1, fy1, (fx2 - fx1), (fy2 - fy1)
-    
-    margin_factor = 2.2
-    rh = int(max(fw, fh) * margin_factor)
-    rw = int(rh * (1080 / 840))
-    cx, cy = int(fx + fw / 2), int(fy + fh / 2)
-    rx, ry = max(0, cx - rw // 2), max(0, cy - rh // 2)
-    
-    if rx + rw > 1920: rx = 1920 - rw
-    if ry + rh > 1080: ry = 1080 - rh
-    return (rx, ry, rw, rh)
+    del judge
+    free_vram()
+    return chosen
 
-def run_phase3_render(video_path, approved_list):
-    print(f"\n=============================================")
-    print(f"🎬 PHASE 3: Dynamic Tracking & NVENC Render with YOLOv8x6...")
-    print(f"=============================================")
-    
-    if not os.path.exists(YOLO_MODEL_PATH):
-        raise FileNotFoundError(f"モデルファイル {YOLO_MODEL_PATH} が同一階層に見つかりません。")
-        
-    # パージされたクリーンなVRAMへ最重量x6モデルをロード
-    yolo_model = YOLO(YOLO_MODEL_PATH).to("cuda", dtype=torch.bfloat16)
-    os.makedirs(OUTPUT_DIR, exist_ok=True)
-    
-    for seg in approved_list:
-        roi = detect_avatar_roi_yolo(yolo_model, video_path, seg['start'])
-        out_filename = f"short_{seg['id']}_{seg['emotion']}_motion{int(seg['motion'])}.mp4"
-        output_path = os.path.join(OUTPUT_DIR, out_filename)
-        duration = seg['end'] - seg['start']
-        rx, ry, rw, rh = roi
-        
-        filter_complex = (
-            f"[0:v]crop=1080:1080:420:0[main];"
-            f"[0:v]crop={rw}:{rh}:{rx}:{ry},scale=1080:840[wipe];"
-            f"[main][wipe]vstack=inputs=2[outv]"
-        )
-        
-        cmd = [
-            FFMPEG_PATH, '-y', '-ss', f"{seg['start']:.3f}", '-i', video_path,
-            '-filter_complex', filter_complex, '-map', '[outv]', '-map', '0:a',
-            '-t', f"{duration:.3f}", 
-            '-c:v', 'h264_nvenc', '-preset', 'p6', '-tune', 'hq', '-b:v', '14M',
-            '-c:a', 'aac', '-b:a', '192k', output_path
-        ]
-        
-        print(f"  🎬 Exporting: {out_filename} ({duration:.2f}s)")
-        subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding='utf-8', errors='ignore')
-        print(f"    ➔ ✅ Complete! (ROI: {roi})")
 
-# ==========================================
-# 🚀 パイプライン・エントリーポイント
-# ==========================================
-if __name__ == "__main__":
-    print("==================================================================")
-    print("🌟 STARTING VTUBER AUTOMATIC SHORTS CREATION PIPELINE 🌟")
-    print("==================================================================")
-    
+def build_filter(box):
+    if box is None:
+        return "[0:v]crop=ih*9/16:ih,scale=1080:1920,setsar=1[outv]"
+    x, y, w, h = box
+    return ("[0:v]crop=ih:ih,scale=1080:1080,setsar=1[main];"
+            f"[0:v]crop={w}:{h}:{x}:{y},scale=1080:840,setsar=1[wipe];"
+            "[main][wipe]vstack=inputs=2[outv]")
+
+
+def render(ffmpeg, ffprobe, video, seg, box, path, encoder):
+    """書き出しに成功したら None、失敗したら理由を返す。"""
+    partial = path.with_name(path.stem + ".partial.mp4")
+    length = seg.end - seg.start
+    quality = ["-preset", "p6", "-tune", "hq"] if encoder.endswith("_nvenc") else []
+    cmd = [ffmpeg, "-y", "-v", "error", "-ss", f"{seg.start:.3f}", "-i", str(video),
+           "-filter_complex", build_filter(box), "-map", "[outv]", "-map", "0:a:0",
+           "-t", f"{length:.3f}", "-map_chapters", "-1", "-c:v", encoder, *quality, "-b:v", "14M",
+           "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", str(partial)]
+    result = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    error = None
+    if result.returncode != 0:
+        error = result.stderr.strip()[-500:] or f"FFmpeg 終了コード {result.returncode}"
+    else:
+        actual = probe_duration(ffprobe, partial)
+        if actual is None or abs(actual - length) > 1.0:
+            error = f"長さが合いません (期待 {length:.1f}秒, 実際 {actual}秒)"
+    if error:
+        partial.unlink(missing_ok=True)
+        return error
+    partial.replace(path)
+    return None
+
+
+def probe_duration(ffprobe, path):
+    result = subprocess.run([ffprobe, "-v", "error", "-show_entries", "format=duration",
+                             "-of", "csv=p=0", str(path)], capture_output=True, text=True)
+    try:
+        return float(result.stdout)
+    except ValueError:
+        return None
+
+
+def main(argv=None):
+    for stream in (sys.stdout, sys.stderr):
+        stream.reconfigure(encoding="utf-8", errors="replace")
+    args = parse_args(argv)
+    ffmpeg, ffprobe = find_tool("ffmpeg"), find_tool("ffprobe")
+
+    segments, duration = select_highlights(ffmpeg, args)
+    if not segments:
+        print("見どころの候補がありませんでした。")
+        return 0
+    if args.dry_run:
+        for i, seg in enumerate(segments[:args.top], 1):
+            print(f"  {i:2} {timestamp(seg.start)} - {timestamp(seg.end)} score={seg.score:.2f}")
+        return 0
+
+    import torch
     if not torch.cuda.is_available():
-        print("❌ Error: CUDA (GPU) is not available. Execution halted.")
-        sys.exit(1)
-        
-    # --- PHASE 1 ---
-    candidates = run_phase1_audio_scan(VIDEO_PATH, threshold_k=2.5)
-    if not candidates:
-        print("❌ No highlight candidates found in Phase 1. Exiting.")
-        sys.exit(0)
-        
-    # --- PHASE 2 ---
-    approved_highlights = run_phase2_vlm_filter(VIDEO_PATH, candidates)
-    if not approved_highlights:
-        print("❌ No highlights approved by VLM in Phase 2. Exiting.")
-        sys.exit(0)
-        
-    # --- PHASE 3 ---
-    run_phase3_render(VIDEO_PATH, approved_highlights)
-    
-    print(f"\n=============================================")
-    print(f"🎉 PIPELINE EXECUTION SUCCESSFUL!")
-    print(f"   Generated short clips saved in: {OUTPUT_DIR}")
-    print(f"=============================================")
+        sys.exit("CUDA が使える GPU が必要です (区間の確認だけなら --dry-run)。")
+    print("[2/3] アバターの位置と表情を調べています")
+    boxes = locate_avatar(args.video, segments, duration)
+    chosen = filter_by_expression(args.video, segments, boxes, args.top, args.vlm)
+
+    print(f"[3/3] {len(chosen)} 本を書き出します: {args.output}")
+    args.output.mkdir(parents=True, exist_ok=True)
+    report, failed = [], 0
+    for rank, (seg, box, label) in enumerate(chosen, 1):
+        path = args.output / f"{rank:02}_{timestamp(seg.start)}{'_' + label if label else ''}.mp4"
+        error = render(ffmpeg, ffprobe, args.video, seg, box, path, args.encoder)
+        failed += error is not None
+        print(f"  {'失敗' if error else '完了'} {path.name} ({seg.end - seg.start:.0f}秒){': ' + error if error else ''}")
+        report.append({"rank": rank, "file": path.name, "start": seg.start, "end": seg.end, "peak": seg.peak,
+                       "score": round(seg.score, 3), "expression": label, "avatar_crop": box, "error": error})
+    (args.output / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    print(f"成功 {len(chosen) - failed} 本 / 失敗 {failed} 本")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

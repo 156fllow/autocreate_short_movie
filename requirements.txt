@@ -8,6 +8,7 @@ torchvision
 # --- Audio Analysis (Phase 1) ---
 librosa==0.11.0
 numpy>=2.0.0
+scipy
 
 # --- Video Processing & CV (Phase 2 & 3) ---
 opencv-python
