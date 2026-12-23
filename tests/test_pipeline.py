@@ -10,8 +10,10 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import avatar
 import expression
+import ffmpeg_tools
 import highlight_scoring as hs
 import pipeline_main as pm
+import subtitles as st
 
 
 class ScoringTest(unittest.TestCase):
@@ -123,8 +125,8 @@ class RenderTest(unittest.TestCase):
             def fake(cmd, **_):
                 Path(cmd[-1]).write_bytes(b"x")
                 return SimpleNamespace(returncode=returncode, stderr="boom")
-            with mock.patch.object(pm.subprocess, "run", fake), \
-                    mock.patch.object(pm, "probe_duration", return_value=duration):
+            with mock.patch.object(ffmpeg_tools.subprocess, "run", fake), \
+                    mock.patch.object(ffmpeg_tools, "probe_duration", return_value=duration):
                 error = pm.render("ffmpeg", "ffprobe", "v.mp4", self.SEG, None, out, "h264_nvenc")
             return error, sorted(p.name for p in Path(d).iterdir())
 
@@ -138,6 +140,105 @@ class RenderTest(unittest.TestCase):
         error, files = self.run_render(0, 7.0)
         self.assertIn("長さ", error)
         self.assertEqual(files, [])
+
+
+def segment(*words, logprob=-0.3):
+    return {"text": "".join(w[2] for w in words), "avg_logprob": logprob, "start": words[0][0],
+            "end": words[-1][1], "words": [dict(zip(("start", "end", "word"), w)) for w in words]}
+
+
+class SubtitleTest(unittest.TestCase):
+    def read(self, text, encoding="utf-8"):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "a.srt"
+            path.write_text(text, encoding=encoding)
+            return st.read_srt(path)
+
+    def test_srt_round_trip(self):
+        cues = [st.Cue(0.5, 1.25, "こんにちは"), st.Cue(3661.0, 3662.5, "2行の\n字幕")]
+        with tempfile.TemporaryDirectory() as d:
+            st.write_srt(Path(d) / "a.srt", cues)
+            self.assertEqual(st.read_srt(Path(d) / "a.srt"), cues)
+
+    def test_hand_edited_srt(self):
+        text = "1\n00:00:01.5 --> 00:00:02,000\n100\n2\n00:00:03,000 --> 00:00:04,000\n\n3\n00:00:05,000 --> 00:00:06,000\n7\n"
+        self.assertEqual(self.read(text), [st.Cue(1.5, 2, "100"), st.Cue(5, 6, "7")])
+
+    def test_broken_srt_names_the_line(self):
+        for bad in ("00:00:01 -> --> x", "00:00:05,000 --> 00:00:01,000"):
+            with self.assertRaisesRegex(ValueError, "2 行目"):
+                self.read(f"1\n{bad}\nあ\n")
+        with self.assertRaisesRegex(ValueError, "UTF-8"):
+            self.read("1\n00:00:01,000 --> 00:00:02,000\nあいう\n", "cp932")
+
+    def test_wrap_fits_and_keeps_all_text(self):
+        for text in ("短い", "あ" * 15, "これ言っていいかわからなかったんで言ってなかったんですけど", "ー" * 40,
+                     "Thequickbrownfoxjumpsoverthelazydogagain", "でも、ギリギリヘンディさんもこういう感じだよ。", "あ" * 100):
+            lines = st.wrap(text)
+            self.assertEqual("".join(lines), text)
+            self.assertTrue(all(0 < st.width(line) <= st.LINE_WIDTH for line in lines), lines)
+        self.assertEqual(st.wrap("妹がちょうど土曜日だったから 久々にゲームできる"), ["妹がちょうど土曜日だったから", "久々にゲームできる"])
+
+    def test_cues_split_long_speech_and_pauses(self):
+        words = [(i * 0.2, i * 0.2 + 0.2, "あい") for i in range(30)] + [(8, 8.1, "うん")]
+        cues = st.make_cues([segment(*words)], [], 20)
+        self.assertEqual("".join(c.text for c in cues), "あい" * 30 + "うん")
+        self.assertTrue(all(st.width(c.text) <= st.MAX_WIDTH for c in cues))
+        self.assertEqual((cues[-1].start, cues[-1].end), (8, 8.8))
+        self.assertTrue(all(a.end <= b.start for a, b in zip(cues, cues[1:])))
+
+    def test_phantom_line_is_dropped_and_words_are_fixed(self):
+        segments = [segment((0, 1, "こうが"), (1, 2, "人報調。")), segment((5, 6, "ご視聴ありがとうございました"))]
+        cues = st.make_cues(st.drop_phantoms(segments), [("こうが人報調", "甲賀忍法帖")], 10)
+        self.assertEqual([c.text for c in cues], ["甲賀忍法帖"])
+
+    def test_hints_are_used_only_when_more_confident(self):
+        for hinted_logprob, expected in ((-0.2, "甲賀"), (-4.1, "こうが")):
+            t = st.Transcriber("ffmpeg", ["甲賀"], [])
+            t.model = mock.Mock()
+            t.model.transcribe.side_effect = [{"segments": [segment((0, 1, "こうが"))]},
+                                              {"segments": [segment((0, 1, "甲賀"), logprob=hinted_logprob)]}]
+            with mock.patch.object(st.subprocess, "run", return_value=SimpleNamespace(returncode=0, stdout=bytes(64000))):
+                self.assertEqual([c.text for c in t("a.mp4")], [expected])
+
+    def test_hint_echo_in_silence_is_dropped(self):
+        hinted = [segment((0, 1, "甲賀!")), segment((5, 6, "甲賀、甲賀")), segment((8, 9, "甲賀だ"))]
+        kept = st.drop_hint_echoes(hinted, [segment((0, 1, "こうが"))], ["甲賀"])
+        self.assertEqual([s["text"] for s in kept], ["甲賀!", "甲賀だ"])
+
+    def test_word_list(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "words.txt"
+            path.write_text("# メモ\n\nバジリスク\nこうが = 甲賀\n", encoding="utf-8-sig")
+            self.assertEqual(st.load_words(path), (["バジリスク", "甲賀"], [("こうが", "甲賀")]))
+
+    def test_ass_control_characters_are_neutralised(self):
+        event = st.build_ass([st.Cue(0, 1, r"{\b0}a\N")], 860).splitlines()[-1]
+        self.assertEqual(event, "Dialogue: 0,0:00:00.00,0:00:01.00,D,,0,0,0,,\uff5b\uffe5b0\uff5da\uffe5N")
+
+    def test_edited_subtitles_are_kept(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch("builtins.print"), \
+                mock.patch.object(st, "Transcriber") as transcriber, \
+                mock.patch.object(st, "burn", return_value=None) as burn:
+            transcriber.return_value.return_value = [st.Cue(0, 1, "自動")]
+            clip = Path(d) / "a.mp4"
+            st.write_srt(clip.with_suffix(".srt"), [st.Cue(0, 1, "手直し")])
+            for redo, expected in ((False, "手直し"), (True, "自動")):
+                self.assertEqual(st.add_subtitles("f", "p", [clip], ([], []), "e", redo), {})
+                self.assertEqual(burn.call_args.args[3][0].text, expected)
+
+    def test_clip_lookup(self):
+        with tempfile.TemporaryDirectory() as d:
+            for name in ("a.mp4", "a.sub.mp4", "a.srt", "b.partial.mp4"):
+                (Path(d) / name).touch()
+            clip = Path(d) / "a.mp4"
+            self.assertEqual(st.find_clips([Path(d), clip.with_suffix(".srt"), Path(d) / "a.sub.mp4"]), [clip])
+
+    def test_position_without_avatar(self):
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / "report.json").write_text('[{"file": "a.mp4", "avatar_crop": null}]')
+            self.assertEqual([st.margin_for(Path(d) / n) for n in ("a.mp4", "b.mp4")],
+                             [st.MARGIN_FULL_SCREEN, st.MARGIN_WITH_AVATAR])
 
 
 if __name__ == "__main__":

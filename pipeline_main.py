@@ -1,17 +1,17 @@
 """配信アーカイブから見どころを選び、縦型ショート動画 (1080x1920) を書き出す。"""
 import argparse
 import gc
+import importlib.util
 import json
-import shutil
-import subprocess
 import sys
 from pathlib import Path
 
 import numpy as np
 
 import highlight_scoring as hs
+import subtitles
+from ffmpeg_tools import HERE, encode, find_tool
 
-HERE = Path(__file__).resolve().parent
 YOLO_MODEL_PATH = HERE / "yolov8x6_animeface.pt"
 MIN_VIDEO_SEC = 60
 
@@ -28,6 +28,8 @@ def parse_args(argv=None):
                    help="配信の最初と最後を除外する秒数 (既定: 120)")
     p.add_argument("--vlm", default="auto", help="表情判定: auto / off / Hugging Face のモデルID (既定: auto)")
     p.add_argument("--encoder", default="h264_nvenc", help="映像エンコーダ (既定: h264_nvenc)")
+    p.add_argument("--subtitles", action="store_true", help="字幕入りの動画 (.sub.mp4) と字幕ファイル (.srt) も作る")
+    p.add_argument("--words", type=Path, help="字幕の単語リスト (省略時は words.txt があれば使う)")
     p.add_argument("--dry-run", action="store_true", help="区間の選択だけを行い、書き出さない")
     args = p.parse_args(argv)
     if args.top < 1:
@@ -44,16 +46,8 @@ def parse_args(argv=None):
         default = args.video.with_suffix(".chat.txt")
         args.chat = default if default.is_file() else None
     args.output = args.output or HERE / "output_shorts" / args.video.stem
+    args.steps = 4 if args.subtitles else 3
     return args
-
-
-def find_tool(name):
-    """同じフォルダーの exe を優先し、なければ PATH から探す。"""
-    local = HERE / f"{name}.exe"
-    path = str(local) if local.is_file() else shutil.which(name)
-    if not path:
-        sys.exit(f"{name} が見つかりません。{HERE} に置くか、PATH に追加してください。")
-    return path
 
 
 def timestamp(sec):
@@ -62,7 +56,7 @@ def timestamp(sec):
 
 
 def select_highlights(ffmpeg, args):
-    print(f"[1/3] 音声を解析しています: {args.video}")
+    print(f"[1/{args.steps}] 音声を解析しています: {args.video}")
     try:
         loudness = hs.read_loudness(ffmpeg, args.video)
     except RuntimeError as e:
@@ -191,35 +185,11 @@ def build_filter(box):
 
 def render(ffmpeg, ffprobe, video, seg, box, path, encoder):
     """書き出しに成功したら None、失敗したら理由を返す。"""
-    partial = path.with_name(path.stem + ".partial.mp4")
     length = seg.end - seg.start
-    quality = ["-preset", "p6", "-tune", "hq"] if encoder.endswith("_nvenc") else []
-    cmd = [ffmpeg, "-y", "-v", "error", "-ss", f"{seg.start:.3f}", "-i", str(video),
-           "-filter_complex", build_filter(box), "-map", "[outv]", "-map", "0:a:0",
-           "-t", f"{length:.3f}", "-map_chapters", "-1", "-c:v", encoder, *quality, "-b:v", "14M",
-           "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", str(partial)]
-    result = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
-    error = None
-    if result.returncode != 0:
-        error = result.stderr.strip()[-500:] or f"FFmpeg 終了コード {result.returncode}"
-    else:
-        actual = probe_duration(ffprobe, partial)
-        if actual is None or abs(actual - length) > 1.0:
-            error = f"長さが合いません (期待 {length:.1f}秒, 実際 {actual}秒)"
-    if error:
-        partial.unlink(missing_ok=True)
-        return error
-    partial.replace(path)
-    return None
-
-
-def probe_duration(ffprobe, path):
-    result = subprocess.run([ffprobe, "-v", "error", "-show_entries", "format=duration",
-                             "-of", "csv=p=0", str(path)], capture_output=True, text=True)
-    try:
-        return float(result.stdout)
-    except ValueError:
-        return None
+    options = ["-ss", f"{seg.start:.3f}", "-i", str(video), "-filter_complex", build_filter(box),
+               "-map", "[outv]", "-map", "0:a:0", "-t", f"{length:.3f}", "-map_chapters", "-1",
+               "-c:a", "aac", "-b:a", "192k"]
+    return encode(ffmpeg, ffprobe, options, path, length, encoder)
 
 
 def main(argv=None):
@@ -227,6 +197,10 @@ def main(argv=None):
         stream.reconfigure(encoding="utf-8", errors="replace")
     args = parse_args(argv)
     ffmpeg, ffprobe = find_tool("ffmpeg"), find_tool("ffprobe")
+    if args.subtitles:
+        if importlib.util.find_spec("whisper") is None:
+            sys.exit("--subtitles には openai-whisper が必要です: pip install -r requirements.txt")
+        words = subtitles.load_words(args.words)
 
     segments, duration = select_highlights(ffmpeg, args)
     if not segments:
@@ -240,26 +214,41 @@ def main(argv=None):
     import torch
     if not torch.cuda.is_available():
         sys.exit("CUDA が使える GPU が必要です (区間の確認だけなら --dry-run)。")
-    print("[2/3] アバターの位置と表情を調べています")
+    print(f"[2/{args.steps}] アバターの位置と表情を調べています")
     boxes = locate_avatar(args.video, segments, duration)
     chosen = filter_by_expression(args.video, segments, boxes, args.top, args.vlm)
 
-    print(f"[3/3] {len(chosen)} 本を書き出します: {args.output}")
+    print(f"[3/{args.steps}] {len(chosen)} 本を書き出します: {args.output}")
     args.output.mkdir(parents=True, exist_ok=True)
-    report, failed = [], 0
+    report = []
     for rank, (seg, box, label) in enumerate(chosen, 1):
         path = args.output / f"{rank:02}_{timestamp(seg.start)}{'_' + label if label else ''}.mp4"
         error = render(ffmpeg, ffprobe, args.video, seg, box, path, args.encoder)
-        failed += error is not None
         print(f"  {'失敗' if error else '完了'} {path.name} ({seg.end - seg.start:.0f}秒){': ' + error if error else ''}")
         report.append({"rank": rank, "file": path.name, "start": seg.start, "end": seg.end, "peak": seg.peak,
                        "score": round(seg.score, 3), "expression": label, "avatar_crop": box, "error": error})
-    (args.output / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
-    stale = {p.name for p in args.output.glob("*.mp4")} - {r["file"] for r in report}
+    write_report(args.output, report)
+    expected = {r["file"] for r in report}
+
+    if args.subtitles:
+        clips = [args.output / r["file"] for r in report if not r["error"]]
+        print(f"[4/{args.steps}] {len(clips)} 本に字幕を付けます")
+        errors = subtitles.add_subtitles(ffmpeg, ffprobe, clips, words, args.encoder)
+        for r in report:
+            r["subtitle_error"] = errors.get(r["file"])
+        write_report(args.output, report)
+        expected |= {subtitles.subtitled_path(c).name for c in clips}
+
+    stale = {p.name for p in args.output.glob("*.mp4")} - expected
     if stale:
         print(f"  注意: 以前の実行で作られた動画が {len(stale)} 本残っています。今回の結果は report.json を見てください。")
-    print(f"成功 {len(chosen) - failed} 本 / 失敗 {failed} 本")
+    failed = sum(bool(r["error"] or r.get("subtitle_error")) for r in report)
+    print(f"成功 {len(report) - failed} 本 / 失敗 {failed} 本")
     return 1 if failed else 0
+
+
+def write_report(folder, report):
+    (folder / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
 if __name__ == "__main__":

@@ -22,3 +22,6 @@ qwen-vl-utils
 # --- Object Detection & Dynamic Tracking (Phase 3 - YOLOv8) ---
 # 🔥 PyTorch 2.6以降のセキュリティ機能との衝突を防ぐため、固定を解除して最新版を導入します
 ultralytics
+
+# --- Subtitles ---
+openai-whisper
